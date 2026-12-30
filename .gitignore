@@ -1,0 +1,9 @@
+.venv/
+data/
+.DS_Store
+__pycache__/
+*.pyc
+*.keras
+*.h5
+*.tflite
+02_training_kd/checkpoints/
