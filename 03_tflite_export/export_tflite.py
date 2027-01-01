@@ -3,9 +3,11 @@ and verify quantization parity on the test split.
 """
 
 import argparse
+import csv
 import sys
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterator, List, Tuple
+from typing import Dict, Iterator, List
 
 import cv2
 import numpy as np
@@ -54,29 +56,23 @@ def load_image_float32(filepath: str, color_mode: str) -> np.ndarray:
 
 def sample_calibration_paths(
     df_train: pd.DataFrame,
-    num_samples: int = 180,
+    calib_per_class: int = 25,
     seed: int = 42,
 ) -> List[str]:
-    """Sample 150-200 representative training images stratified across classes."""
-    n = min(len(df_train), num_samples)
+    """Sample `calib_per_class` training images per class (strictly from train split)."""
     rng = np.random.default_rng(seed)
-    classes = sorted(df_train["label"].unique())
-    per_class = max(1, n // len(classes))
-
     selected_indices: List[int] = []
-    for cls in classes:
+
+    print(f"\nStratified INT8 calibration sampling (target={calib_per_class} per class, train split only):")
+    for cls in CLASS_NAMES:
         cls_indices = df_train.index[df_train["label"] == cls].to_numpy()
-        take = min(len(cls_indices), per_class)
+        take = min(len(cls_indices), calib_per_class)
         chosen = rng.choice(cls_indices, size=take, replace=False)
         selected_indices.extend(chosen.tolist())
-
-    # Top up remaining slots randomly without replacement to reach exact n
-    if len(selected_indices) < n:
-        remaining = np.setdiff1d(df_train.index.to_numpy(), np.array(selected_indices))
-        extra = rng.choice(remaining, size=n - len(selected_indices), replace=False)
-        selected_indices.extend(extra.tolist())
+        print(f"  {cls:22s}: {take}/{len(cls_indices)} train images")
 
     rng.shuffle(selected_indices)
+    print(f"Total calibration images selected: {len(selected_indices)}")
     return df_train.loc[selected_indices, "filepath"].tolist()
 
 
@@ -161,6 +157,44 @@ def evaluate_tflite_model(
     }
 
 
+def log_tflite_comparison(log_csv: Path, row: Dict[str, object]) -> None:
+    log_csv.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "timestamp",
+        "version_tag",
+        "source_model",
+        "color_mode",
+        "calib_per_class",
+        "calib_total",
+        "fp32_accuracy",
+        "fp32_macro_f1",
+        "fp32_size_mb",
+        "int8_accuracy",
+        "int8_macro_f1",
+        "int8_size_mb",
+        "acc_drop",
+        "f1_drop",
+        "fp32_path",
+        "int8_path",
+    ]
+    file_exists = log_csv.exists() and log_csv.stat().st_size > 0
+    with open(log_csv, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+    print(f"Appended TFLite parity comparison to {log_csv}")
+
+
+def build_export_stem(model_stem: str, version_tag: str) -> str:
+    tag = version_tag.strip()
+    if not tag:
+        return model_stem
+    if model_stem.endswith(f"_{tag}"):
+        return model_stem
+    return f"{model_stem}_{tag}"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Export a trained .keras model to Float32 and full-integer INT8 TFLite."
@@ -191,10 +225,16 @@ def parse_args() -> argparse.Namespace:
         help="Directory to write exported .tflite files.",
     )
     parser.add_argument(
-        "--num_calib",
+        "--calib_per_class",
         type=int,
-        default=180,
-        help="Number of training images for INT8 calibration (recommended: 150-200).",
+        default=25,
+        help="Stratified train images per class for INT8 calibration (default: 25; v2: 50 -> 350 total).",
+    )
+    parser.add_argument(
+        "--version_tag",
+        type=str,
+        default="v1",
+        help="Version tag for exported .tflite filenames and parity log (default: v1).",
     )
     parser.add_argument(
         "--seed",
@@ -219,16 +259,18 @@ def main() -> None:
     df_test = df[df["split"] == "test"].reset_index(drop=True)
 
     print(f"Loading Keras model from {model_path} ...")
-    model = tf.keras.models.load_model(model_path)
+    model = tf.keras.models.load_model(model_path, compile=False)
 
-    stem = model_path.stem
-    fp32_path = out_dir / f"{stem}_float32.tflite"
-    int8_path = out_dir / f"{stem}_int8.tflite"
+    export_stem = build_export_stem(model_path.stem, args.version_tag)
+    fp32_path = out_dir / f"{export_stem}_float32.tflite"
+    int8_path = out_dir / f"{export_stem}_int8.tflite"
 
     print(f"Exporting Float32 TFLite -> {fp32_path}")
     export_float32_tflite(model, fp32_path)
 
-    calib_paths = sample_calibration_paths(df_train, num_samples=args.num_calib, seed=args.seed)
+    calib_paths = sample_calibration_paths(
+        df_train, calib_per_class=args.calib_per_class, seed=args.seed
+    )
     print(f"Exporting INT8 TFLite ({len(calib_paths)} calibration images) -> {int8_path}")
     export_int8_tflite(model, calib_paths, args.color_mode, int8_path)
 
@@ -259,6 +301,29 @@ def main() -> None:
     print(
         f"Delta (FP32 - INT8): Acc = {acc_drop:+.4f} | Macro F1 = {f1_drop:+.4f} | "
         f"Size Reduction = {compression:.2f}x"
+    )
+
+    log_csv = out_dir / "tflite_results.csv"
+    log_tflite_comparison(
+        log_csv,
+        {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "version_tag": args.version_tag,
+            "source_model": model_path.name,
+            "color_mode": args.color_mode,
+            "calib_per_class": args.calib_per_class,
+            "calib_total": len(calib_paths),
+            "fp32_accuracy": f"{fp32_metrics['accuracy']:.6f}",
+            "fp32_macro_f1": f"{fp32_metrics['macro_f1']:.6f}",
+            "fp32_size_mb": f"{fp32_metrics['size_mb']:.4f}",
+            "int8_accuracy": f"{int8_metrics['accuracy']:.6f}",
+            "int8_macro_f1": f"{int8_metrics['macro_f1']:.6f}",
+            "int8_size_mb": f"{int8_metrics['size_mb']:.4f}",
+            "acc_drop": f"{acc_drop:+.6f}",
+            "f1_drop": f"{f1_drop:+.6f}",
+            "fp32_path": str(fp32_path.as_posix()),
+            "int8_path": str(int8_path.as_posix()),
+        },
     )
 
 

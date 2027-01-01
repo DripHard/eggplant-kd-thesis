@@ -3,15 +3,16 @@
 Supports:
 - Full Teacher -> Student response-based Knowledge Distillation (default)
 - Standalone MobileNetV2 baseline training for color-space ablation (--baseline_only)
+- v2 opt-in improvements: --version_tag, --use_class_weights, --label_smoothing,
+  --color_safe_aug, and Validation Macro F1 checkpointing.
 """
 
 import argparse
 import csv
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -23,6 +24,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
+from sklearn.utils.class_weight import compute_class_weight
 import tensorflow as tf
 from tensorflow import keras
 
@@ -80,7 +82,17 @@ def load_splits_dataframe(csv_path: str) -> pd.DataFrame:
     return df
 
 
-def build_augmentation_pipeline() -> keras.Sequential:
+def build_augmentation_pipeline(color_safe: bool = False) -> keras.Sequential:
+    if color_safe:
+        return keras.Sequential(
+            [
+                keras.layers.RandomFlip("horizontal_and_vertical"),
+                keras.layers.RandomRotation(0.15),
+                keras.layers.RandomZoom(0.15),
+                keras.layers.RandomContrast(factor=0.1),
+            ],
+            name="data_augmentation_color_safe",
+        )
     return keras.Sequential(
         [
             keras.layers.RandomFlip("horizontal_and_vertical"),
@@ -98,6 +110,7 @@ def make_dataset(
     color_mode: str,
     batch_size: int = 32,
     training: bool = False,
+    color_safe_aug: bool = False,
     seed: int = 42,
 ) -> tf.data.Dataset:
     filepaths = df_split["filepath"].to_numpy(dtype=str)
@@ -122,7 +135,7 @@ def make_dataset(
     ds = ds.cache()
 
     if training:
-        aug = build_augmentation_pipeline()
+        aug = build_augmentation_pipeline(color_safe=color_safe_aug)
         ds = ds.shuffle(buffer_size=len(df_split), seed=seed, reshuffle_each_iteration=True)
         ds = ds.batch(batch_size)
         ds = ds.map(
@@ -133,6 +146,53 @@ def make_dataset(
         ds = ds.batch(batch_size)
 
     return ds.prefetch(tf.data.AUTOTUNE)
+
+
+def compute_balanced_class_weights(df_train: pd.DataFrame) -> np.ndarray:
+    y_train = df_train["label_idx"].to_numpy(dtype=np.int32)
+    classes = np.arange(NUM_CLASSES, dtype=np.int32)
+    weights = compute_class_weight(class_weight="balanced", classes=classes, y=y_train)
+    print("\nBalanced Class Weights (train split):")
+    for idx, name in enumerate(CLASS_NAMES):
+        print(f"  {name:22s}: {weights[idx]:.4f}")
+    return weights.astype(np.float32)
+
+
+def make_supervised_ce_loss(
+    num_classes: int = NUM_CLASSES,
+    label_smoothing: float = 0.0,
+    class_weights: Optional[np.ndarray] = None,
+):
+    """Build a supervised cross-entropy loss supporting optional label smoothing & class weights."""
+    cw_tensor = (
+        tf.constant(class_weights, dtype=tf.float32)
+        if class_weights is not None
+        else None
+    )
+
+    def loss_fn(y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
+        y_int = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
+        if label_smoothing > 0.0:
+            y_oh = tf.one_hot(y_int, depth=num_classes, dtype=tf.float32)
+            per_sample = keras.losses.categorical_crossentropy(
+                y_oh,
+                y_pred,
+                from_logits=True,
+                label_smoothing=label_smoothing,
+            )
+        else:
+            per_sample = keras.losses.sparse_categorical_crossentropy(
+                y_int,
+                y_pred,
+                from_logits=True,
+            )
+
+        if cw_tensor is not None:
+            sample_w = tf.gather(cw_tensor, y_int)
+            return tf.reduce_mean(per_sample * sample_w)
+        return tf.reduce_mean(per_sample)
+
+    return loss_fn
 
 
 def build_teacher_resnet50(num_classes: int = NUM_CLASSES) -> Tuple[keras.Model, keras.Model]:
@@ -187,26 +247,47 @@ def unfreeze_top_layers(base_model: keras.Model, num_layers: int) -> None:
             layer.trainable = True
 
 
-class BestWeightsTracker(keras.callbacks.Callback):
-    """Tracks and restores the best weights of a target model based on a validation metric."""
+class ValMacroF1Checkpoint(keras.callbacks.Callback):
+    """Computes val_macro_f1 each epoch and retains the best weights of `target_model`."""
 
-    def __init__(self, target_model: keras.Model, monitor: str = "val_loss"):
+    def __init__(self, target_model: keras.Model, val_ds: tf.data.Dataset, label: str = "Model"):
         super().__init__()
         self.target_model = target_model
-        self.monitor = monitor
-        self.best_value = np.inf
+        self.val_ds = val_ds
+        self.label = label
+        self.best_f1 = -1.0
+        self.best_epoch = -1
         self.best_weights = None
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
-        current = logs.get(self.monitor)
-        if current is not None and current < self.best_value:
-            self.best_value = float(current)
+        y_true_list = []
+        y_pred_list = []
+        for x_batch, y_batch in self.val_ds:
+            logits = self.target_model(x_batch, training=False).numpy()
+            y_true_list.append(y_batch.numpy())
+            y_pred_list.append(np.argmax(logits, axis=1))
+
+        y_true = np.concatenate(y_true_list, axis=0)
+        y_pred = np.concatenate(y_pred_list, axis=0)
+        val_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+        logs["val_macro_f1"] = val_f1
+
+        if val_f1 > self.best_f1:
+            self.best_f1 = val_f1
+            self.best_epoch = epoch + 1
             self.best_weights = self.target_model.get_weights()
+            print(f" - val_macro_f1: {val_f1:.4f} (new best for {self.label})")
+        else:
+            print(f" - val_macro_f1: {val_f1:.4f} (best: {self.best_f1:.4f} @ ep {self.best_epoch})")
 
     def restore_best(self) -> None:
         if self.best_weights is not None:
             self.target_model.set_weights(self.best_weights)
+            print(
+                f"[{self.label}] Restored best weights from epoch {self.best_epoch} "
+                f"(val_macro_f1={self.best_f1:.4f})"
+            )
 
 
 class Distiller(keras.Model):
@@ -300,10 +381,9 @@ def train_standalone_model(
     unfreeze_layers: int,
     steps_per_epoch: int,
     label: str,
+    ce_loss,
 ) -> keras.Model:
-    """Two-stage training: frozen-base warmup (Adam 1e-3) + selective unfreezing (CosineDecay 1e-4)."""
-    ce_loss = keras.losses.SparseCategoricalCrossentropy(from_logits=True)
-
+    """Two-stage training: frozen-base warmup (Adam 1e-3) + selective unfreezing (CosineDecay 1e-4 -> 1e-6)."""
     # Stage 1: Warm-up with frozen base
     print(f"\n[{label}] Stage 1: Warm-up ({warmup_epochs} epochs, frozen base, lr=1e-3)")
     base_model.trainable = False
@@ -315,33 +395,33 @@ def train_standalone_model(
     if warmup_epochs > 0:
         model.fit(train_ds, validation_data=val_ds, epochs=warmup_epochs, verbose=1)
 
-    # Stage 2: Selective unfreezing with CosineDecay
+    # Stage 2: Selective unfreezing with CosineDecay (1e-4 -> 1e-6)
     print(
         f"\n[{label}] Stage 2: Fine-tuning ({finetune_epochs} epochs, "
-        f"top {unfreeze_layers} layers unfrozen, CosineDecay from 1e-4)"
+        f"top {unfreeze_layers} layers unfrozen, CosineDecay 1e-4 -> 1e-6)"
     )
     unfreeze_top_layers(base_model, unfreeze_layers)
     decay_steps = max(1, finetune_epochs * steps_per_epoch)
     lr_schedule = keras.optimizers.schedules.CosineDecay(
         initial_learning_rate=1e-4,
         decay_steps=decay_steps,
-        alpha=1e-2,
+        alpha=1e-2,  # 1e-4 * 1e-2 = 1e-6 final learning rate
     )
     model.compile(
         optimizer=keras.optimizers.Adam(learning_rate=lr_schedule),
         loss=ce_loss,
         metrics=[keras.metrics.SparseCategoricalAccuracy(name="accuracy")],
     )
-    best_tracker = BestWeightsTracker(target_model=model, monitor="val_loss")
+    f1_ckpt = ValMacroF1Checkpoint(target_model=model, val_ds=val_ds, label=label)
     if finetune_epochs > 0:
         model.fit(
             train_ds,
             validation_data=val_ds,
             epochs=finetune_epochs,
-            callbacks=[best_tracker],
+            callbacks=[f1_ckpt],
             verbose=1,
         )
-        best_tracker.restore_best()
+        f1_ckpt.restore_best()
 
     return model
 
@@ -357,11 +437,10 @@ def train_distilled_student(
     temp: float,
     alpha: float,
     steps_per_epoch: int,
+    student_loss_fn,
 ) -> keras.Model:
     """Two-stage KD training for MobileNetV2 student using frozen ResNet50 teacher."""
-    student_loss_fn = keras.losses.SparseCategoricalCrossentropy(from_logits=True)
     distillation_loss_fn = keras.losses.KLDivergence()
-
     distiller = Distiller(student=student, teacher=teacher)
 
     # Stage 1: Warm-up with frozen student base
@@ -380,17 +459,17 @@ def train_distilled_student(
     if warmup_epochs > 0:
         distiller.fit(train_ds, validation_data=val_ds, epochs=warmup_epochs, verbose=1)
 
-    # Stage 2: Selective unfreezing (top 40 layers for MobileNetV2) with CosineDecay
+    # Stage 2: Selective unfreezing (top 40 layers for MobileNetV2) with CosineDecay (1e-4 -> 1e-6)
     print(
         f"\n[Student KD] Stage 2: Fine-tuning ({finetune_epochs} epochs, "
-        f"top 40 layers unfrozen, CosineDecay from 1e-4, T={temp}, alpha={alpha})"
+        f"top 40 layers unfrozen, CosineDecay 1e-4 -> 1e-6, T={temp}, alpha={alpha})"
     )
     unfreeze_top_layers(student_base, 40)
     decay_steps = max(1, finetune_epochs * steps_per_epoch)
     lr_schedule = keras.optimizers.schedules.CosineDecay(
         initial_learning_rate=1e-4,
         decay_steps=decay_steps,
-        alpha=1e-2,
+        alpha=1e-2,  # 1e-4 * 1e-2 = 1e-6 final learning rate
     )
     distiller.compile(
         optimizer=keras.optimizers.Adam(learning_rate=lr_schedule),
@@ -399,16 +478,16 @@ def train_distilled_student(
         alpha=alpha,
         temperature=temp,
     )
-    best_tracker = BestWeightsTracker(target_model=student, monitor="val_student_loss")
+    f1_ckpt = ValMacroF1Checkpoint(target_model=student, val_ds=val_ds, label="Student KD")
     if finetune_epochs > 0:
         distiller.fit(
             train_ds,
             validation_data=val_ds,
             epochs=finetune_epochs,
-            callbacks=[best_tracker],
+            callbacks=[f1_ckpt],
             verbose=1,
         )
-        best_tracker.restore_best()
+        f1_ckpt.restore_best()
 
     return student
 
@@ -451,24 +530,50 @@ def log_results(results_csv: Path, row: Dict[str, object]) -> None:
     results_csv.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "timestamp",
+        "version_tag",
         "model_type",
         "color_mode",
         "temp",
         "alpha",
         "warmup_epochs",
         "finetune_epochs",
+        "use_class_weights",
+        "label_smoothing",
+        "color_safe_aug",
         "accuracy",
         "macro_precision",
         "macro_recall",
         "macro_f1",
         "model_path",
     ]
-    file_exists = results_csv.exists() and results_csv.stat().st_size > 0
-    with open(results_csv, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not file_exists:
+
+    if results_csv.exists() and results_csv.stat().st_size > 0:
+        with open(results_csv, mode="r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            existing_rows = list(reader)
+
+        if existing_fields != fieldnames:
+            merged_fields = list(existing_fields)
+            for col in fieldnames:
+                if col not in merged_fields:
+                    merged_fields.append(col)
+            with open(results_csv, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=merged_fields)
+                writer.writeheader()
+                for old_row in existing_rows:
+                    writer.writerow(old_row)
+                writer.writerow(row)
+        else:
+            with open(results_csv, mode="a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writerow(row)
+    else:
+        with open(results_csv, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-        writer.writerow(row)
+            writer.writerow(row)
+
     print(f"Logged metrics to {results_csv}")
 
 
@@ -525,6 +630,28 @@ def parse_args() -> argparse.Namespace:
         help="Directory to save trained .keras models.",
     )
     parser.add_argument(
+        "--version_tag",
+        type=str,
+        default="v1",
+        help="Version tag appended to saved checkpoints and logged to results.csv (default: v1).",
+    )
+    parser.add_argument(
+        "--use_class_weights",
+        action="store_true",
+        help="Apply balanced class weights computed on the train split to Teacher and Student CE loss.",
+    )
+    parser.add_argument(
+        "--label_smoothing",
+        type=float,
+        default=0.0,
+        help="Label smoothing factor for supervised CE loss (default: 0.0; recommended v2: 0.05).",
+    )
+    parser.add_argument(
+        "--color_safe_aug",
+        action="store_true",
+        help="Use geometric + mild contrast (0.1) augmentations without brightness/hue jitter.",
+    )
+    parser.add_argument(
         "--batch_size",
         type=int,
         default=32,
@@ -553,20 +680,45 @@ def main() -> None:
     df_test = df[df["split"] == "test"].reset_index(drop=True)
 
     print(
-        f"Loaded splits from {args.csv} | color_mode={args.color_mode} | "
-        f"train={len(df_train)}, val={len(df_val)}, test={len(df_test)}"
+        f"Loaded splits from {args.csv} | version_tag={args.version_tag} | "
+        f"color_mode={args.color_mode} | train={len(df_train)}, val={len(df_val)}, test={len(df_test)}"
+    )
+    print(
+        f"Options: use_class_weights={args.use_class_weights}, "
+        f"label_smoothing={args.label_smoothing}, color_safe_aug={args.color_safe_aug}"
+    )
+
+    class_weights = compute_balanced_class_weights(df_train) if args.use_class_weights else None
+    supervised_ce_loss = make_supervised_ce_loss(
+        num_classes=NUM_CLASSES,
+        label_smoothing=args.label_smoothing,
+        class_weights=class_weights,
     )
 
     train_ds = make_dataset(
-        df_train, args.color_mode, batch_size=args.batch_size, training=True, seed=args.seed
+        df_train,
+        args.color_mode,
+        batch_size=args.batch_size,
+        training=True,
+        color_safe_aug=args.color_safe_aug,
+        seed=args.seed,
     )
     val_ds = make_dataset(
-        df_val, args.color_mode, batch_size=args.batch_size, training=False, seed=args.seed
+        df_val,
+        args.color_mode,
+        batch_size=args.batch_size,
+        training=False,
+        seed=args.seed,
     )
     test_ds = make_dataset(
-        df_test, args.color_mode, batch_size=args.batch_size, training=False, seed=args.seed
+        df_test,
+        args.color_mode,
+        batch_size=args.batch_size,
+        training=False,
+        seed=args.seed,
     )
     steps_per_epoch = int(np.ceil(len(df_train) / args.batch_size))
+    tag_suffix = f"_{args.version_tag}" if args.version_tag else ""
 
     if args.baseline_only:
         student, student_base = build_student_mobilenetv2(NUM_CLASSES)
@@ -579,10 +731,11 @@ def main() -> None:
             finetune_epochs=args.finetune_epochs,
             unfreeze_layers=40,
             steps_per_epoch=steps_per_epoch,
-            label=f"MobileNetV2 Baseline ({args.color_mode})",
+            label=f"MobileNetV2 Baseline ({args.color_mode}, {args.version_tag})",
+            ce_loss=supervised_ce_loss,
         )
         metrics = evaluate_model(student, test_ds)
-        model_path = out_dir / f"mobilenetv2_baseline_{args.color_mode}.keras"
+        model_path = out_dir / f"mobilenetv2_baseline_{args.color_mode}{tag_suffix}.keras"
         student.save(model_path)
         print(f"Saved baseline student model to {model_path}")
 
@@ -590,12 +743,16 @@ def main() -> None:
             results_csv,
             {
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "version_tag": args.version_tag,
                 "model_type": "mobilenetv2_baseline",
                 "color_mode": args.color_mode,
                 "temp": "",
                 "alpha": "",
                 "warmup_epochs": args.warmup_epochs,
                 "finetune_epochs": args.finetune_epochs,
+                "use_class_weights": args.use_class_weights,
+                "label_smoothing": args.label_smoothing,
+                "color_safe_aug": args.color_safe_aug,
                 "accuracy": f"{metrics['accuracy']:.6f}",
                 "macro_precision": f"{metrics['macro_precision']:.6f}",
                 "macro_recall": f"{metrics['macro_recall']:.6f}",
@@ -617,10 +774,11 @@ def main() -> None:
         finetune_epochs=args.finetune_epochs,
         unfreeze_layers=30,
         steps_per_epoch=steps_per_epoch,
-        label=f"ResNet50 Teacher ({args.color_mode})",
+        label=f"ResNet50 Teacher ({args.color_mode}, {args.version_tag})",
+        ce_loss=supervised_ce_loss,
     )
     teacher_metrics = evaluate_model(teacher, test_ds)
-    teacher_path = out_dir / f"resnet50_teacher_{args.color_mode}.keras"
+    teacher_path = out_dir / f"resnet50_teacher_{args.color_mode}{tag_suffix}.keras"
     teacher.save(teacher_path)
     print(f"Saved teacher model to {teacher_path}")
 
@@ -628,12 +786,16 @@ def main() -> None:
         results_csv,
         {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "version_tag": args.version_tag,
             "model_type": "resnet50_teacher",
             "color_mode": args.color_mode,
             "temp": "",
             "alpha": "",
             "warmup_epochs": args.warmup_epochs,
             "finetune_epochs": args.finetune_epochs,
+            "use_class_weights": args.use_class_weights,
+            "label_smoothing": args.label_smoothing,
+            "color_safe_aug": args.color_safe_aug,
             "accuracy": f"{teacher_metrics['accuracy']:.6f}",
             "macro_precision": f"{teacher_metrics['macro_precision']:.6f}",
             "macro_recall": f"{teacher_metrics['macro_recall']:.6f}",
@@ -655,9 +817,12 @@ def main() -> None:
         temp=args.temp,
         alpha=args.alpha,
         steps_per_epoch=steps_per_epoch,
+        student_loss_fn=supervised_ce_loss,
     )
     student_metrics = evaluate_model(student, test_ds)
-    student_path = out_dir / f"mobilenetv2_kd_{args.color_mode}_T{args.temp}_a{args.alpha}.keras"
+    student_path = (
+        out_dir / f"mobilenetv2_kd_{args.color_mode}_T{args.temp}_a{args.alpha}{tag_suffix}.keras"
+    )
     student.save(student_path)
     print(f"Saved distilled student model to {student_path}")
 
@@ -665,12 +830,16 @@ def main() -> None:
         results_csv,
         {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "version_tag": args.version_tag,
             "model_type": "mobilenetv2_kd",
             "color_mode": args.color_mode,
             "temp": args.temp,
             "alpha": args.alpha,
             "warmup_epochs": args.warmup_epochs,
             "finetune_epochs": args.finetune_epochs,
+            "use_class_weights": args.use_class_weights,
+            "label_smoothing": args.label_smoothing,
+            "color_safe_aug": args.color_safe_aug,
             "accuracy": f"{student_metrics['accuracy']:.6f}",
             "macro_precision": f"{student_metrics['macro_precision']:.6f}",
             "macro_recall": f"{student_metrics['macro_recall']:.6f}",
