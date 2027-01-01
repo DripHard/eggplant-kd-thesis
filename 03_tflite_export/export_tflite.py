@@ -23,7 +23,6 @@ if str(PREPROC_DIR) not in sys.path:
 
 from color_spaces import SUPPORTED_COLOR_MODES, transform_color_space  # noqa: E402
 
-IMG_SIZE = 224
 CLASS_NAMES = [
     "Healthy",
     "Cercospora_Leaf_Spot",
@@ -46,11 +45,11 @@ def resolve_filepath(filepath: str) -> str:
     return str(path)
 
 
-def load_image_float32(filepath: str, color_mode: str) -> np.ndarray:
+def load_image_float32(filepath: str, color_mode: str, img_size: int = 224) -> np.ndarray:
     img_bgr = cv2.imread(filepath)
     if img_bgr is None:
         raise ValueError(f"Failed to read image: {filepath}")
-    transformed = transform_color_space(img_bgr, mode=color_mode, size=IMG_SIZE)
+    transformed = transform_color_space(img_bgr, mode=color_mode, size=img_size)
     return transformed.astype(np.float32)
 
 
@@ -87,11 +86,12 @@ def export_int8_tflite(
     model: tf.keras.Model,
     calib_paths: List[str],
     color_mode: str,
+    img_size: int,
     out_path: Path,
 ) -> Path:
     def representative_dataset_gen() -> Iterator[List[np.ndarray]]:
         for path in calib_paths:
-            img = load_image_float32(path, color_mode)
+            img = load_image_float32(path, color_mode, img_size=img_size)
             yield [np.expand_dims(img, axis=0)]
 
     converter = tf.lite.TFLiteConverter.from_keras_model(model)
@@ -110,6 +110,7 @@ def evaluate_tflite_model(
     tflite_path: Path,
     df_test: pd.DataFrame,
     color_mode: str,
+    img_size: int = 224,
 ) -> Dict[str, float]:
     interpreter = tf.lite.Interpreter(model_path=str(tflite_path))
     interpreter.allocate_tensors()
@@ -124,11 +125,18 @@ def evaluate_tflite_model(
     in_scale, in_zero = input_details["quantization"]
     out_scale, out_zero = output_details["quantization"]
 
+    expected_h, expected_w = int(input_details["shape"][1]), int(input_details["shape"][2])
+    if expected_h != img_size or expected_w != img_size:
+        raise ValueError(
+            f"TFLite model expects ({expected_h}, {expected_w}) input, "
+            f"but --img_size={img_size} was specified."
+        )
+
     y_true: List[int] = []
     y_pred: List[int] = []
 
     for _, row in df_test.iterrows():
-        img = load_image_float32(row["filepath"], color_mode)
+        img = load_image_float32(row["filepath"], color_mode, img_size=img_size)
         inp = np.expand_dims(img, axis=0)
 
         if in_dtype in (np.int8, np.uint8) and in_scale > 0:
@@ -163,6 +171,7 @@ def log_tflite_comparison(log_csv: Path, row: Dict[str, object]) -> None:
         "timestamp",
         "version_tag",
         "source_model",
+        "img_size",
         "color_mode",
         "calib_per_class",
         "calib_total",
@@ -177,12 +186,34 @@ def log_tflite_comparison(log_csv: Path, row: Dict[str, object]) -> None:
         "fp32_path",
         "int8_path",
     ]
-    file_exists = log_csv.exists() and log_csv.stat().st_size > 0
-    with open(log_csv, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not file_exists:
+
+    if log_csv.exists() and log_csv.stat().st_size > 0:
+        with open(log_csv, mode="r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            existing_rows = list(reader)
+
+        if existing_fields != fieldnames:
+            merged_fields = list(existing_fields)
+            for col in fieldnames:
+                if col not in merged_fields:
+                    merged_fields.append(col)
+            with open(log_csv, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=merged_fields)
+                writer.writeheader()
+                for old_row in existing_rows:
+                    writer.writerow(old_row)
+                writer.writerow(row)
+        else:
+            with open(log_csv, mode="a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writerow(row)
+    else:
+        with open(log_csv, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-        writer.writerow(row)
+            writer.writerow(row)
+
     print(f"Appended TFLite parity comparison to {log_csv}")
 
 
@@ -219,6 +250,12 @@ def parse_args() -> argparse.Namespace:
         help="Color space transformation mode matching the trained model.",
     )
     parser.add_argument(
+        "--img_size",
+        type=int,
+        default=224,
+        help="Input spatial resolution matching the trained model (default: 224; supports 256, etc.).",
+    )
+    parser.add_argument(
         "--out_dir",
         type=str,
         default="03_tflite_export",
@@ -228,7 +265,7 @@ def parse_args() -> argparse.Namespace:
         "--calib_per_class",
         type=int,
         default=25,
-        help="Stratified train images per class for INT8 calibration (default: 25; v2: 50 -> 350 total).",
+        help="Stratified train images per class for INT8 calibration (default: 25; v2/v3: 50 -> 350 total).",
     )
     parser.add_argument(
         "--version_tag",
@@ -258,7 +295,7 @@ def main() -> None:
     df_train = df[df["split"] == "train"].reset_index(drop=True)
     df_test = df[df["split"] == "test"].reset_index(drop=True)
 
-    print(f"Loading Keras model from {model_path} ...")
+    print(f"Loading Keras model from {model_path} (img_size={args.img_size}) ...")
     model = tf.keras.models.load_model(model_path, compile=False)
 
     export_stem = build_export_stem(model_path.stem, args.version_tag)
@@ -272,11 +309,11 @@ def main() -> None:
         df_train, calib_per_class=args.calib_per_class, seed=args.seed
     )
     print(f"Exporting INT8 TFLite ({len(calib_paths)} calibration images) -> {int8_path}")
-    export_int8_tflite(model, calib_paths, args.color_mode, int8_path)
+    export_int8_tflite(model, calib_paths, args.color_mode, args.img_size, int8_path)
 
-    print(f"\nEvaluating exported TFLite models on test split ({len(df_test)} images)...")
-    fp32_metrics = evaluate_tflite_model(fp32_path, df_test, args.color_mode)
-    int8_metrics = evaluate_tflite_model(int8_path, df_test, args.color_mode)
+    print(f"\nEvaluating exported TFLite models on test split ({len(df_test)} images, img_size={args.img_size})...")
+    fp32_metrics = evaluate_tflite_model(fp32_path, df_test, args.color_mode, img_size=args.img_size)
+    int8_metrics = evaluate_tflite_model(int8_path, df_test, args.color_mode, img_size=args.img_size)
 
     print("\n=== TFLite Quantization Parity Summary ===")
     print(
@@ -310,6 +347,7 @@ def main() -> None:
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "version_tag": args.version_tag,
             "source_model": model_path.name,
+            "img_size": args.img_size,
             "color_mode": args.color_mode,
             "calib_per_class": args.calib_per_class,
             "calib_total": len(calib_paths),
