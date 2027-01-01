@@ -1,5 +1,6 @@
 .venv/
 data/
+data/Raw_Dataset/
 .DS_Store
 __pycache__/
 *.pyc
@@ -7,3 +8,11 @@ __pycache__/
 *.h5
 *.tflite
 02_training_kd/checkpoints/
+
+# Android Studio & Gradle
+04_android_app/app/src/androidTest/assets/test_images/
+04_android_app/local.properties
+.gradle/
+**/build/
+.idea/
+

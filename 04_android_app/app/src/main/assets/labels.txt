@@ -1,0 +1,7 @@
+Healthy
+Cercospora_Leaf_Spot
+Bacterial_Leaf_Spot
+Bacterial_Blight
+Powdery_Mildew
+Mosaic_Virus
+Little_Leaf
