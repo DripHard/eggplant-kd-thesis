@@ -363,7 +363,7 @@ def build_teacher_model(
     x = base_model(x, training=False)
     x = keras.layers.GlobalAveragePooling2D(name="gap")(x)
     x = keras.layers.Dropout(dropout_rate, name="dropout")(x)
-    logits = keras.layers.Dense(num_classes, activation=None, name="logits")(x)
+    logits = keras.layers.Dense(num_classes, activation=None, dtype="float32", name="logits")(x)
     model = keras.Model(inputs=inputs, outputs=logits, name=f"{arch}_teacher")
     return model, base_model
 
@@ -375,7 +375,7 @@ def build_ensemble_teacher(teachers: List[keras.Model], img_size: int = 224) -> 
     for teacher in teachers:
         teacher.trainable = False
         logits_list.append(teacher(inputs, training=False))
-    avg_logits = keras.layers.Average(name="ensemble_avg_logits")(logits_list)
+    avg_logits = keras.layers.Average(dtype="float32", name="ensemble_avg_logits")(logits_list)
     ensemble = keras.Model(inputs=inputs, outputs=avg_logits, name="ensemble_teacher")
     ensemble.trainable = False
     return ensemble
@@ -400,9 +400,33 @@ def build_student_mobilenetv2(
     x = base_model(x, training=False)
     x = keras.layers.GlobalAveragePooling2D(name="gap")(x)
     x = keras.layers.Dropout(dropout_rate, name="dropout")(x)
-    logits = keras.layers.Dense(num_classes, activation=None, name="logits")(x)
+    logits = keras.layers.Dense(num_classes, activation=None, dtype="float32", name="logits")(x)
     model = keras.Model(inputs=inputs, outputs=logits, name="mobilenetv2_student")
     return model, base_model
+
+
+def export_clean_float32_student(
+    student: keras.Model,
+    img_size: int,
+    num_classes: int,
+    dropout_rate: float,
+) -> keras.Model:
+    """Rebuild MobileNetV2 student under float32 policy and copy trained weights for TFLite safety."""
+    prev_policy = keras.mixed_precision.global_policy()
+    if prev_policy.name == "float32":
+        return student
+    try:
+        keras.mixed_precision.set_global_policy("float32")
+        fp32_student, _ = build_student_mobilenetv2(
+            img_size=img_size,
+            num_classes=num_classes,
+            dropout_rate=dropout_rate,
+        )
+        fp32_student.set_weights(student.get_weights())
+        print("[Mixed Precision] Rebuilt clean float32 MobileNetV2 student for .keras/TFLite export.")
+        return fp32_student
+    finally:
+        keras.mixed_precision.set_global_policy(prev_policy)
 
 
 def _freeze_batchnorm_recursive(layer: keras.layers.Layer) -> None:
@@ -534,8 +558,9 @@ class Distiller(keras.Model):
         alpha: float = 0.5,
         temperature: float = 4.0,
         mixup_alpha: float = 0.0,
+        jit_compile: bool = False,
     ):
-        super().compile(optimizer=optimizer)
+        super().compile(optimizer=optimizer, jit_compile=jit_compile)
         self.student_loss_fn = student_loss_fn
         self.distillation_loss_fn = distillation_loss_fn
         self.alpha = float(alpha)
@@ -551,21 +576,30 @@ class Distiller(keras.Model):
             x_in, y_target = x, y
             y_acc = y
 
-        teacher_logits = self.teacher(x_in, training=False)
+        teacher_logits = tf.cast(self.teacher(x_in, training=False), tf.float32)
 
         with tf.GradientTape() as tape:
-            student_logits = self.student(x_in, training=True)
+            student_logits = tf.cast(self.student(x_in, training=True), tf.float32)
 
-            student_loss = self.student_loss_fn(y_target, student_logits)
-            distillation_loss = self.distillation_loss_fn(
-                tf.nn.softmax(teacher_logits / self.temperature, axis=-1),
-                tf.nn.softmax(student_logits / self.temperature, axis=-1),
-            ) * (self.temperature ** 2)
+            student_loss = tf.cast(self.student_loss_fn(y_target, student_logits), tf.float32)
+            distillation_loss = tf.cast(
+                self.distillation_loss_fn(
+                    tf.nn.softmax(teacher_logits / self.temperature, axis=-1),
+                    tf.nn.softmax(student_logits / self.temperature, axis=-1),
+                )
+                * (self.temperature ** 2),
+                tf.float32,
+            )
 
             loss = self.alpha * distillation_loss + (1.0 - self.alpha) * student_loss
+            loss_for_grad = (
+                self.optimizer.scale_loss(loss)
+                if hasattr(self.optimizer, "scale_loss")
+                else loss
+            )
 
         trainable_vars = self.student.trainable_variables
-        gradients = tape.gradient(loss, trainable_vars)
+        gradients = tape.gradient(loss_for_grad, trainable_vars)
         self.optimizer.apply_gradients(zip(gradients, trainable_vars))
 
         self.total_loss_tracker.update_state(loss)
@@ -577,8 +611,8 @@ class Distiller(keras.Model):
 
     def test_step(self, data):
         x, y = data
-        student_logits = self.student(x, training=False)
-        student_loss = self.student_loss_fn(y, student_logits)
+        student_logits = tf.cast(self.student(x, training=False), tf.float32)
+        student_loss = tf.cast(self.student_loss_fn(y, student_logits), tf.float32)
 
         self.student_loss_tracker.update_state(student_loss)
         self.accuracy_metric.update_state(y, student_logits)
@@ -734,6 +768,7 @@ def train_distilled_student(
         alpha=alpha,
         temperature=temp,
         mixup_alpha=mixup_alpha,
+        jit_compile=False,
     )
     if warmup_epochs > 0:
         distiller.fit(train_ds, validation_data=val_ds, epochs=warmup_epochs, verbose=1)
@@ -766,6 +801,7 @@ def train_distilled_student(
         alpha=alpha,
         temperature=temp,
         mixup_alpha=mixup_alpha,
+        jit_compile=False,
     )
     f1_ckpt = ValMacroF1Checkpoint(target_model=student, val_ds=val_ds, label="Student KD")
     if finetune_epochs > 0:
@@ -786,7 +822,7 @@ def evaluate_model(model: keras.Model, test_ds: tf.data.Dataset, label: str = "M
     y_pred_list = []
 
     for x_batch, y_batch in test_ds:
-        logits = model(x_batch, training=False).numpy()
+        logits = tf.cast(model(x_batch, training=False), tf.float32).numpy()
         preds = np.argmax(logits, axis=1)
         y_true_list.append(y_batch.numpy())
         y_pred_list.append(preds)
@@ -987,6 +1023,16 @@ def parse_args() -> argparse.Namespace:
         help="AdamW weight decay in Stage 2 and Dropout(0.35) head when > 0 (default: 0.0; v3: 1e-4).",
     )
     parser.add_argument(
+        "--reuse_teachers",
+        action="store_true",
+        help="If a teacher .keras checkpoint already exists in --out_dir, load it instead of retraining.",
+    )
+    parser.add_argument(
+        "--mixed_precision",
+        action="store_true",
+        help="Enable mixed_float16 policy (with float32 heads/KD loss and clean float32 student export).",
+    )
+    parser.add_argument(
         "--batch_size",
         type=int,
         default=32,
@@ -1039,6 +1085,10 @@ def make_result_row(
 def main() -> None:
     args = parse_args()
     set_global_seed(args.seed)
+
+    if args.mixed_precision:
+        keras.mixed_precision.set_global_policy("mixed_float16")
+        print("[Mixed Precision] Enabled global policy: mixed_float16 (float32 heads & KD loss)")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1128,7 +1178,13 @@ def main() -> None:
         )
         metrics = evaluate_model(student, test_ds, label="MobileNetV2 Baseline")
         model_path = out_dir / f"mobilenetv2_baseline_{args.color_mode}{tag_suffix}.keras"
-        student.save(model_path)
+        student_to_save = export_clean_float32_student(
+            student,
+            img_size=args.img_size,
+            num_classes=NUM_CLASSES,
+            dropout_rate=dropout_rate,
+        )
+        student_to_save.save(model_path)
         print(f"Saved baseline student model to {model_path}")
 
         log_results(
@@ -1143,48 +1199,54 @@ def main() -> None:
         )
         return
 
-    # 1. Train Teacher(s)
+    # 1. Train (or reuse) Teacher(s)
     if args.teacher_arch == "ensemble":
         trained_teachers: List[keras.Model] = []
         for member_arch in ENSEMBLE_MEMBERS:
-            t_model, t_base = build_teacher_model(
-                arch=member_arch,
-                img_size=args.img_size,
-                num_classes=NUM_CLASSES,
-                dropout_rate=dropout_rate,
-            )
-            t_model = train_standalone_model(
-                model=t_model,
-                base_model=t_base,
-                train_ds=train_ds,
-                val_ds=val_ds,
-                warmup_epochs=args.warmup_epochs,
-                finetune_epochs=args.finetune_epochs,
-                steps_per_epoch=steps_per_epoch,
-                label=f"{member_arch} Teacher ({args.color_mode}, {args.version_tag})",
-                ce_loss=supervised_ce_loss,
-                unfreeze_layers=teacher_unfreeze_layers,
-                unfreeze_ratio=teacher_unfreeze_ratio,
-                freeze_bn=True,
-                mixup_alpha=args.mixup_alpha,
-                weight_decay=args.weight_decay,
-            )
-            t_metrics = evaluate_model(t_model, test_ds, label=f"{member_arch} Teacher")
             t_path = out_dir / f"{member_arch}_teacher_{args.color_mode}{tag_suffix}.keras"
-            t_model.save(t_path)
-            print(f"Saved {member_arch} teacher model to {t_path}")
+            if args.reuse_teachers and t_path.exists():
+                print(f"\n[Reuse Teacher] Loading existing {member_arch} checkpoint from {t_path}")
+                t_model = keras.models.load_model(t_path, compile=False)
+                t_model.trainable = False
+                evaluate_model(t_model, test_ds, label=f"{member_arch} Teacher (Reused)")
+            else:
+                t_model, t_base = build_teacher_model(
+                    arch=member_arch,
+                    img_size=args.img_size,
+                    num_classes=NUM_CLASSES,
+                    dropout_rate=dropout_rate,
+                )
+                t_model = train_standalone_model(
+                    model=t_model,
+                    base_model=t_base,
+                    train_ds=train_ds,
+                    val_ds=val_ds,
+                    warmup_epochs=args.warmup_epochs,
+                    finetune_epochs=args.finetune_epochs,
+                    steps_per_epoch=steps_per_epoch,
+                    label=f"{member_arch} Teacher ({args.color_mode}, {args.version_tag})",
+                    ce_loss=supervised_ce_loss,
+                    unfreeze_layers=teacher_unfreeze_layers,
+                    unfreeze_ratio=teacher_unfreeze_ratio,
+                    freeze_bn=True,
+                    mixup_alpha=args.mixup_alpha,
+                    weight_decay=args.weight_decay,
+                )
+                t_metrics = evaluate_model(t_model, test_ds, label=f"{member_arch} Teacher")
+                t_model.save(t_path)
+                print(f"Saved {member_arch} teacher model to {t_path}")
 
-            log_results(
-                results_csv,
-                make_result_row(
-                    args=args,
-                    model_type=f"{member_arch}_teacher",
-                    teacher_arch=member_arch,
-                    metrics=t_metrics,
-                    model_path=str(t_path.as_posix()),
-                ),
-            )
-            t_model.trainable = False
+                log_results(
+                    results_csv,
+                    make_result_row(
+                        args=args,
+                        model_type=f"{member_arch}_teacher",
+                        teacher_arch=member_arch,
+                        metrics=t_metrics,
+                        model_path=str(t_path.as_posix()),
+                    ),
+                )
+                t_model.trainable = False
             trained_teachers.append(t_model)
             gc.collect()
 
@@ -1201,43 +1263,49 @@ def main() -> None:
             ),
         )
     else:
-        teacher, teacher_base = build_teacher_model(
-            arch=args.teacher_arch,
-            img_size=args.img_size,
-            num_classes=NUM_CLASSES,
-            dropout_rate=dropout_rate,
-        )
-        teacher = train_standalone_model(
-            model=teacher,
-            base_model=teacher_base,
-            train_ds=train_ds,
-            val_ds=val_ds,
-            warmup_epochs=args.warmup_epochs,
-            finetune_epochs=args.finetune_epochs,
-            steps_per_epoch=steps_per_epoch,
-            label=f"{args.teacher_arch} Teacher ({args.color_mode}, {args.version_tag})",
-            ce_loss=supervised_ce_loss,
-            unfreeze_layers=teacher_unfreeze_layers,
-            unfreeze_ratio=teacher_unfreeze_ratio,
-            freeze_bn=True,
-            mixup_alpha=args.mixup_alpha,
-            weight_decay=args.weight_decay,
-        )
-        teacher_metrics = evaluate_model(teacher, test_ds, label=f"{args.teacher_arch} Teacher")
         teacher_path = out_dir / f"{args.teacher_arch}_teacher_{args.color_mode}{tag_suffix}.keras"
-        teacher.save(teacher_path)
-        print(f"Saved teacher model to {teacher_path}")
+        if args.reuse_teachers and teacher_path.exists():
+            print(f"\n[Reuse Teacher] Loading existing {args.teacher_arch} checkpoint from {teacher_path}")
+            teacher = keras.models.load_model(teacher_path, compile=False)
+            teacher.trainable = False
+            evaluate_model(teacher, test_ds, label=f"{args.teacher_arch} Teacher (Reused)")
+        else:
+            teacher, teacher_base = build_teacher_model(
+                arch=args.teacher_arch,
+                img_size=args.img_size,
+                num_classes=NUM_CLASSES,
+                dropout_rate=dropout_rate,
+            )
+            teacher = train_standalone_model(
+                model=teacher,
+                base_model=teacher_base,
+                train_ds=train_ds,
+                val_ds=val_ds,
+                warmup_epochs=args.warmup_epochs,
+                finetune_epochs=args.finetune_epochs,
+                steps_per_epoch=steps_per_epoch,
+                label=f"{args.teacher_arch} Teacher ({args.color_mode}, {args.version_tag})",
+                ce_loss=supervised_ce_loss,
+                unfreeze_layers=teacher_unfreeze_layers,
+                unfreeze_ratio=teacher_unfreeze_ratio,
+                freeze_bn=True,
+                mixup_alpha=args.mixup_alpha,
+                weight_decay=args.weight_decay,
+            )
+            teacher_metrics = evaluate_model(teacher, test_ds, label=f"{args.teacher_arch} Teacher")
+            teacher.save(teacher_path)
+            print(f"Saved teacher model to {teacher_path}")
 
-        log_results(
-            results_csv,
-            make_result_row(
-                args=args,
-                model_type=f"{args.teacher_arch}_teacher",
-                teacher_arch=args.teacher_arch,
-                metrics=teacher_metrics,
-                model_path=str(teacher_path.as_posix()),
-            ),
-        )
+            log_results(
+                results_csv,
+                make_result_row(
+                    args=args,
+                    model_type=f"{args.teacher_arch}_teacher",
+                    teacher_arch=args.teacher_arch,
+                    metrics=teacher_metrics,
+                    model_path=str(teacher_path.as_posix()),
+                ),
+            )
         distill_teacher = teacher
 
     # 2. Train MobileNetV2 Student with Knowledge Distillation
@@ -1267,7 +1335,13 @@ def main() -> None:
     student_path = (
         out_dir / f"mobilenetv2_kd_{args.color_mode}_T{args.temp}_a{args.alpha}{tag_suffix}.keras"
     )
-    student.save(student_path)
+    student_to_save = export_clean_float32_student(
+        student,
+        img_size=args.img_size,
+        num_classes=NUM_CLASSES,
+        dropout_rate=dropout_rate,
+    )
+    student_to_save.save(student_path)
     print(f"Saved distilled student model to {student_path}")
 
     log_results(
